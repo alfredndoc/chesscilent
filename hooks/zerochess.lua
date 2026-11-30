@@ -15,7 +15,7 @@ local function algToSq0(alg)
 end
 
 return {
-    name = "BoardViewChess",
+    name = "Chess/Zero",
 
     detect = function(ctx)
         local mods = ctx.RS:FindFirstChild("Modules")
@@ -36,7 +36,7 @@ return {
         local lastShownBoard = nil
         local hookActive = false
         local onChangeCb = nil
-        local lastArrow = nil -- { uci = string, color = Color3 }
+        local lastArrow = nil
 
         local origNew = BoardView.new
         local origShow = BoardView.Show
@@ -390,7 +390,7 @@ return {
         end
 
         return {
-            name            = "BoardViewChess",
+            name            = "Chess/Zero",
             getFen          = getFen,
             shouldHintNow   = shouldHintNow,
             drawArrow       = drawArrow,
