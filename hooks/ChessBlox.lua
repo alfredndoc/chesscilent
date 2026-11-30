@@ -281,21 +281,21 @@ return {
 
         local function drawArrow(uci, color)
             if type(uci) ~= "string" or #uci < 4 then
-                return
+                return nil
             end
             local state = getState()
             if not state or not state.id then
-                return
+                return nil
             end
             local board, sqSize, surface = getTableGeometry(state.id)
             if not board then
-                return
+                return nil
             end
 
             local fromSq = uciSqToIndex(uci:sub(1, 2))
             local toSq = uciSqToIndex(uci:sub(3, 4))
             if not fromSq or not toSq then
-                return
+                return nil
             end
 
             local upVector = board.CFrame.UpVector
@@ -304,7 +304,7 @@ return {
             local diff = pTo - pFrom
             local dist = diff.Magnitude
             if dist < 0.01 then
-                return
+                return toSq
             end
 
             local arrowColor = color or Color3.fromRGB(110, 190, 60)
@@ -369,6 +369,8 @@ return {
 
             model.Parent = ensureArrowFolder()
             table.insert(activeArrows, model)
+
+            return toSq
         end
 
         local function squareScreenPos(destSq)
@@ -424,7 +426,7 @@ return {
                 if key ~= lastStateKey then
                     lastStateKey = key
                     if onChange then
-                        onChange()
+                        onChange(getFen())
                     end
                 end
             end
@@ -453,6 +455,8 @@ return {
                 task.spawn(hookCharacter, localPlayer.Character)
             end
             table.insert(hookConns, localPlayer.CharacterAdded:Connect(hookCharacter))
+
+            task.defer(notifyIfChanged)
         end
 
         return {
