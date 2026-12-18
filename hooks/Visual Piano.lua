@@ -1,4 +1,4 @@
--- Visual Piano Chess Hook
+-- Visual Piano Chess Hook (3D Board Arrows)
 -- Targets:
 --   Workspace.Rooms.Lobby.AlwaysVisible.Games.Chess.Chessboard
 --   Workspace.Rooms.Lobby.AlwaysVisible.Games.Chess.ClientScript
@@ -70,22 +70,33 @@ return {
         local changeCallback = nil
         local hookInstalled = false
         local eventConn = nil
+        local childRemovedConn = nil
 
         -- Originals for clean uninstall
         local origNew = ChessboardModule.new
         local origMovePiece = ChessboardModule.movePiece
 
-        -- Drawing objects
-        local drawings = {}
+        -- 3D Arrow container in CurrentCamera (local-only, never blocks {Pieces, Squares} raycasts)
+        local arrowFolder = Instance.new("Folder")
+        arrowFolder.Name = "_VisualPianoArrows"
+        arrowFolder.Parent = Workspace.CurrentCamera
 
-        local function clearDrawings()
-            for _, obj in ipairs(drawings) do
-                pcall(function()
-                    obj.Visible = false
-                    obj:Remove()
-                end)
+        local function ensureArrowFolder()
+            local cam = Workspace.CurrentCamera
+            if not arrowFolder or not arrowFolder.Parent then
+                arrowFolder = Instance.new("Folder")
+                arrowFolder.Name = "_VisualPianoArrows"
+                arrowFolder.Parent = cam
+            elseif cam and arrowFolder.Parent ~= cam then
+                arrowFolder.Parent = cam
             end
-            table.clear(drawings)
+            return arrowFolder
+        end
+
+        local function clearArrows()
+            if arrowFolder then
+                arrowFolder:ClearAllChildren()
+            end
         end
 
         local function notifyChange()
@@ -117,13 +128,21 @@ return {
             end
         end
 
-        local function squareScreenPos(destSq)
-            local x, y = sqToCoords(destSq)
+        local function getSquarePart(sq)
+            local x, y = sqToCoords(sq)
             if not x or not y then
                 return nil
             end
-            local sqPart = squaresFolder:FindFirstChild(tostring(x) .. tostring(y))
-            if not sqPart or not sqPart:IsA("BasePart") then
+            local part = squaresFolder:FindFirstChild(tostring(x) .. tostring(y))
+            if part and part:IsA("BasePart") then
+                return part
+            end
+            return nil
+        end
+
+        local function squareScreenPos(destSq)
+            local sqPart = getSquarePart(destSq)
+            if not sqPart then
                 return nil
             end
             local cam = Workspace.CurrentCamera
@@ -138,7 +157,6 @@ return {
             return Vector2.new(screenPos.X, screenPos.Y)
         end
 
-        -- Fallback FEN placement from replicated Pieces attributes (for spectating / pre-join)
         local function buildPlacementFromPieces()
             local grid = {}
             for x = 1, 8 do
@@ -197,7 +215,6 @@ return {
                 return string.format("%s %s - - 0 1", placement, activeTurn)
             end
 
-            -- 1. Piece placement (rank 8 down to rank 1)
             local rows = table.create(8)
             for y = 8, 1, -1 do
                 local rowStr = ""
@@ -225,7 +242,7 @@ return {
             end
             local placement = table.concat(rows, "/")
 
-            -- 2. Castling availability (mirrors ChessboardModule:getValidMoves including king.checked)
+            -- Castling availability (mirrors ChessboardModule:getValidMoves including king.checked)
             local castling = ""
             local wKing = activeBoard.pieces[13]
             local wRookQ = activeBoard.pieces[9]
@@ -254,7 +271,6 @@ return {
                 castling = "-"
             end
 
-            -- 3. En passant target square
             local epSquare = "-"
             if activeBoard.passant and not activeBoard.passant.taken then
                 local epY = activeBoard.passant.y + (activeBoard.passant.side == "white" and -1 or 1)
@@ -279,53 +295,107 @@ return {
             if not activeBoard then
                 return false
             end
-            local side = (activeTurn == "w") and "white" or "black"
-            return activeBoard:hasLegalMoves(side)
+
+            local turnSide = (activeTurn == "w") and "white" or "black"
+            if localSide and localSide ~= turnSide then
+                return false
+            end
+
+            return activeBoard:hasLegalMoves(turnSide)
+        end
+
+        local function makeArrowPart(className, color, transparency)
+            local part = Instance.new(className)
+            part.Anchored = true
+            part.CanCollide = false
+            part.CanQuery = false
+            part.CanTouch = false
+            part.CastShadow = false
+            part.Material = Enum.Material.SmoothPlastic
+            part.Color = color
+            part.Transparency = transparency
+            part.TopSurface = Enum.SurfaceType.Smooth
+            part.BottomSurface = Enum.SurfaceType.Smooth
+            return part
         end
 
         local function drawArrow(uci, color)
-            clearDrawings()
+            clearArrows()
+
+            -- Guard against stale async engine results arriving after a move
+            if not shouldHintNow() then
+                return
+            end
             if type(uci) ~= "string" or #uci < 4 then
                 return
             end
 
-            local p1 = squareScreenPos(uci:sub(1, 2))
-            local p2 = squareScreenPos(uci:sub(3, 4))
-            if not p1 or not p2 then
+            local fromSq = getSquarePart(uci:sub(1, 2))
+            local toSq = getSquarePart(uci:sub(3, 4))
+            if not fromSq or not toSq then
                 return
             end
 
-            local dir = p2 - p1
-            local len = dir.Magnitude
-            if len < 1 then
+            local sqSize = math.min(fromSq.Size.X, fromSq.Size.Z)
+            local boardTopY = math.max(
+                fromSq.Position.Y + fromSq.Size.Y * 0.5,
+                toSq.Position.Y + toSq.Size.Y * 0.5
+            ) + 0.035
+
+            local rawStart = Vector3.new(fromSq.Position.X, boardTopY, fromSq.Position.Z)
+            local rawEnd = Vector3.new(toSq.Position.X, boardTopY, toSq.Position.Z)
+            local rawVec = rawEnd - rawStart
+            local rawDist = rawVec.Magnitude
+            if rawDist < 0.05 then
                 return
             end
-            local unit = dir / len
-            local perp = Vector2.new(-unit.Y, unit.X)
-            local arrowColor = color or Color3.fromRGB(0, 220, 120)
 
-            local headLen = math.clamp(len * 0.22, 10, 22)
-            local headWidth = headLen * 0.55
-            local shaftEnd = p2 - unit * (headLen * 0.7)
+            local unit = rawVec / rawDist
+            local pStart = rawStart + unit * (sqSize * 0.12)
+            local pEnd = rawEnd - unit * (sqSize * 0.08)
+            local dist = (pEnd - pStart).Magnitude
+            if dist < 0.05 then
+                return
+            end
 
-            local line = Drawing.new("Line")
-            line.From = p1
-            line.To = shaftEnd
-            line.Color = arrowColor
-            line.Thickness = 4
-            line.Transparency = 0.85
-            line.Visible = true
-            table.insert(drawings, line)
+            local arrowColor = typeof(color) == "Color3" and color or Color3.fromRGB(0, 210, 120)
+            local transparency = 0.2
+            local thickness = 0.04
+            local shaftWidth = sqSize * 0.18
+            local headHalfWidth = sqSize * 0.24
+            local headLen = math.min(sqSize * 0.42, dist * 0.48)
+            local shaftLen = math.max(0.01, dist - headLen)
+            local shaftEnd = pStart + unit * shaftLen
 
-            local tri = Drawing.new("Triangle")
-            tri.PointA = p2
-            tri.PointB = p2 - unit * headLen + perp * headWidth
-            tri.PointC = p2 - unit * headLen - perp * headWidth
-            tri.Color = arrowColor
-            tri.Filled = true
-            tri.Transparency = 0.85
-            tri.Visible = true
-            table.insert(drawings, tri)
+            local folder = ensureArrowFolder()
+
+            -- 1. Rounded tail cap
+            local tailCap = makeArrowPart("Part", arrowColor, transparency)
+            tailCap.Shape = Enum.PartType.Cylinder
+            tailCap.Size = Vector3.new(thickness, shaftWidth, shaftWidth)
+            tailCap.CFrame = CFrame.lookAt(pStart, pEnd, Vector3.yAxis) * CFrame.Angles(0, 0, math.rad(90))
+            tailCap.Parent = folder
+
+            -- 2. Shaft
+            local shaftMid = (pStart + shaftEnd) * 0.5
+            local shaft = makeArrowPart("Part", arrowColor, transparency)
+            shaft.Size = Vector3.new(shaftWidth, thickness, shaftLen)
+            shaft.CFrame = CFrame.lookAt(shaftMid, pEnd, Vector3.yAxis)
+            shaft.Parent = folder
+
+            -- 3. Flat arrowhead (two flush WedgeParts meeting along centerline)
+            local headMid = (shaftEnd + pEnd) * 0.5
+            local headBaseCF = CFrame.lookAt(headMid, pEnd, Vector3.yAxis)
+
+            local leftWedge = makeArrowPart("WedgePart", arrowColor, transparency)
+            leftWedge.Size = Vector3.new(thickness, headHalfWidth, headLen)
+            leftWedge.CFrame = headBaseCF * CFrame.new(-headHalfWidth * 0.5, 0, 0) * CFrame.Angles(0, 0, math.rad(90))
+            leftWedge.Parent = folder
+
+            local rightWedge = makeArrowPart("WedgePart", arrowColor, transparency)
+            rightWedge.Size = Vector3.new(thickness, headHalfWidth, headLen)
+            rightWedge.CFrame = headBaseCF * CFrame.new(headHalfWidth * 0.5, 0, 0) * CFrame.Angles(0, 0, math.rad(-90))
+            rightWedge.Parent = folder
         end
 
         local function installHook(onChange)
@@ -337,7 +407,6 @@ return {
 
             scanMidGameState()
 
-            -- Hook ChessboardModule for exact board mutations
             ChessboardModule.new = function(...)
                 local instance = origNew(...)
                 activeBoard = instance
@@ -345,7 +414,7 @@ return {
                 halfmoveClock = 0
                 fullmoveNumber = 1
                 awaitingPromotion = false
-                clearDrawings()
+                clearArrows()
                 notifyChange()
                 return instance
             end
@@ -362,9 +431,9 @@ return {
 
                 activeBoard = self
 
-                -- Promotion completion ("qu" / "kn") updates piece.type without flipping turn again
                 if target == "qu" or target == "kn" then
                     awaitingPromotion = false
+                    clearArrows()
                     notifyChange()
                     return result
                 end
@@ -383,14 +452,21 @@ return {
                         fullmoveNumber += 1
                     end
 
-                    clearDrawings()
+                    clearArrows()
                     notifyChange()
                 end
 
                 return result
             end
 
-            -- Hook GameEvent for authoritative turn, side, promotion, and match lifecycle
+            -- Clear immediately if ClientScript destroys its turn Highlight
+            childRemovedConn = chessFolder.ChildRemoved:Connect(function(child)
+                if child:IsA("Highlight") then
+                    isMyTurn = false
+                    clearArrows()
+                end
+            end)
+
             eventConn = gameEvent.OnClientEvent:Connect(function(payload)
                 local t = type(payload)
                 if t == "number" then
@@ -405,7 +481,7 @@ return {
                         isMyTurn = false
                         awaitingPromotion = false
                         activeBoard = nil
-                        clearDrawings()
+                        clearArrows()
                     end
                     notifyChange()
                 elseif t == "boolean" then
@@ -418,13 +494,14 @@ return {
                         end
                     end
                     if not payload then
-                        clearDrawings()
+                        clearArrows()
                     end
                     notifyChange()
                 elseif t == "buffer" then
                     local _, code = ChessboardModule.readBuffer(payload)
                     if code == "pr" then
                         awaitingPromotion = true
+                        clearArrows()
                         notifyChange()
                     end
                 end
@@ -439,10 +516,18 @@ return {
                     eventConn:Disconnect()
                     eventConn = nil
                 end
+                if childRemovedConn then
+                    childRemovedConn:Disconnect()
+                    childRemovedConn = nil
+                end
                 hookInstalled = false
             end
             changeCallback = nil
-            clearDrawings()
+            clearArrows()
+            if arrowFolder then
+                arrowFolder:Destroy()
+                arrowFolder = nil
+            end
         end
 
         return {
@@ -450,7 +535,7 @@ return {
             getFen          = getFen,
             shouldHintNow   = shouldHintNow,
             drawArrow       = drawArrow,
-            clearArrow      = clearDrawings,
+            clearArrow      = clearArrows,
             squareScreenPos = squareScreenPos,
             uciToSan        = function(uci, fen)
                 return ctx.uciToSanFen(uci, fen)
