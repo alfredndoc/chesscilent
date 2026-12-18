@@ -38,6 +38,17 @@ local function coordsToSq(x, y)
     return string.char(96 + x) .. tostring(y)
 end
 
+local function getSquareTopY(part)
+    local cf = part.CFrame
+    local sz = part.Size
+    local halfH = (
+        math.abs(cf.XVector.Y) * sz.X +
+        math.abs(cf.YVector.Y) * sz.Y +
+        math.abs(cf.ZVector.Y) * sz.Z
+    ) * 0.5
+    return part.Position.Y + halfH
+end
+
 return {
     name = "Visual Piano",
 
@@ -52,7 +63,6 @@ return {
     install = function(ctx)
         local chessFolder = getChessFolder()
         local squaresFolder = chessFolder:WaitForChild("Squares")
-        local piecesFolder = chessFolder:WaitForChild("Pieces")
         local gameEvent = chessFolder:WaitForChild("GameEvent")
         local promotionGui = chessFolder:FindFirstChild("PromotionGui")
         local ChessboardModule = require(chessFolder:WaitForChild("Chessboard"))
@@ -76,19 +86,20 @@ return {
         local origNew = ChessboardModule.new
         local origMovePiece = ChessboardModule.movePiece
 
-        -- 3D Arrow container in CurrentCamera (local-only, never blocks {Pieces, Squares} raycasts)
-        local arrowFolder = Instance.new("Folder")
+        -- 3D Arrow container in Workspace (ignored by ClientScript's Include raycast on {Pieces, Squares})
+        local arrowFolder = Workspace:FindFirstChild("_VisualPianoArrows")
+        if arrowFolder then
+            arrowFolder:Destroy()
+        end
+        arrowFolder = Instance.new("Folder")
         arrowFolder.Name = "_VisualPianoArrows"
-        arrowFolder.Parent = Workspace.CurrentCamera
+        arrowFolder.Parent = Workspace
 
         local function ensureArrowFolder()
-            local cam = Workspace.CurrentCamera
             if not arrowFolder or not arrowFolder.Parent then
                 arrowFolder = Instance.new("Folder")
                 arrowFolder.Name = "_VisualPianoArrows"
-                arrowFolder.Parent = cam
-            elseif cam and arrowFolder.Parent ~= cam then
-                arrowFolder.Parent = cam
+                arrowFolder.Parent = Workspace
             end
             return arrowFolder
         end
@@ -96,35 +107,6 @@ return {
         local function clearArrows()
             if arrowFolder then
                 arrowFolder:ClearAllChildren()
-            end
-        end
-
-        local function notifyChange()
-            if changeCallback then
-                task.defer(changeCallback)
-            end
-        end
-
-        -- Recover live state if injected mid-match
-        local function scanMidGameState()
-            if not activeBoard and type(getgc) == "function" then
-                for _, obj in ipairs(getgc(true)) do
-                    if type(obj) == "table" and getmetatable(obj) == ChessboardModule then
-                        if type(obj.board) == "table" and type(obj.pieces) == "table" then
-                            activeBoard = obj
-                            inMatch = true
-                            break
-                        end
-                    end
-                end
-            end
-
-            -- ClientScript creates a Highlight directly under chessFolder during startTurn()
-            if chessFolder:FindFirstChildOfClass("Highlight") then
-                isMyTurn = true
-            end
-            if promotionGui and promotionGui.Enabled then
-                awaitingPromotion = true
             end
         end
 
@@ -140,6 +122,21 @@ return {
             return nil
         end
 
+        local function getSquareSize()
+            local sq11 = squaresFolder:FindFirstChild("11")
+            local sq21 = squaresFolder:FindFirstChild("21")
+            if sq11 and sq21 and sq11:IsA("BasePart") and sq21:IsA("BasePart") then
+                local dist = (sq21.Position - sq11.Position).Magnitude
+                if dist > 0.1 then
+                    return dist
+                end
+            end
+            if sq11 and sq11:IsA("BasePart") then
+                return math.max(sq11.Size.X, sq11.Size.Z)
+            end
+            return 2
+        end
+
         local function squareScreenPos(destSq)
             local sqPart = getSquarePart(destSq)
             if not sqPart then
@@ -149,7 +146,7 @@ return {
             if not cam then
                 return nil
             end
-            local worldPos = sqPart.Position + Vector3.new(0, sqPart.Size.Y * 0.5, 0)
+            local worldPos = Vector3.new(sqPart.Position.X, getSquareTopY(sqPart), sqPart.Position.Z)
             local screenPos, onScreen = cam:WorldToViewportPoint(worldPos)
             if not onScreen and screenPos.Z <= 0 then
                 return nil
@@ -157,64 +154,51 @@ return {
             return Vector2.new(screenPos.X, screenPos.Y)
         end
 
-        local function buildPlacementFromPieces()
-            local grid = {}
-            for x = 1, 8 do
-                grid[x] = {}
-            end
-            for _, model in ipairs(piecesFolder:GetChildren()) do
-                if not model:GetAttribute("taken") then
-                    local sqStr = model:GetAttribute("square")
-                    local pType = model:GetAttribute("type")
-                    local pSide = model:GetAttribute("side")
-                    if type(sqStr) == "string" and #sqStr == 2 and pType and pSide then
-                        local x = tonumber(sqStr:sub(1, 1))
-                        local y = tonumber(sqStr:sub(2, 2))
-                        if x and y and grid[x] then
-                            grid[x][y] = { type = pType, side = pSide }
+        -- Recover live state if injected mid-match
+        local function scanMidGameState()
+            if not activeBoard and type(getgc) == "function" then
+                for _, obj in ipairs(getgc(true)) do
+                    if type(obj) == "table" and getmetatable(obj) == ChessboardModule then
+                        if type(obj.board) == "table" and type(obj.pieces) == "table" then
+                            activeBoard = obj
+                            inMatch = true
+                            if obj.passant and obj.passant.side then
+                                activeTurn = (obj.passant.side == "white") and "b" or "w"
+                            else
+                                local wMoved, bMoved = false, false
+                                for _, p in pairs(obj.pieces) do
+                                    if p.moved or p.taken then
+                                        if p.side == "white" then wMoved = true else bMoved = true end
+                                    end
+                                end
+                                if wMoved and not bMoved then
+                                    activeTurn = "b"
+                                end
+                            end
+                            break
                         end
                     end
                 end
             end
 
-            local rows = table.create(8)
-            for y = 8, 1, -1 do
-                local rowStr = ""
-                local empty = 0
-                for x = 1, 8 do
-                    local p = grid[x][y]
-                    if p then
-                        if empty > 0 then
-                            rowStr ..= tostring(empty)
-                            empty = 0
-                        end
-                        local ch = PIECE_FEN[p.type] or "p"
-                        if p.side == "white" then
-                            ch = ch:upper()
-                        end
-                        rowStr ..= ch
-                    else
-                        empty += 1
-                    end
-                end
-                if empty > 0 then
-                    rowStr ..= tostring(empty)
-                end
-                table.insert(rows, rowStr)
+            -- ClientScript creates a Highlight directly under chessFolder during startTurn()
+            if chessFolder:FindFirstChildOfClass("Highlight") then
+                isMyTurn = true
             end
-            return table.concat(rows, "/")
+            if promotionGui and promotionGui.Enabled then
+                awaitingPromotion = true
+            end
         end
 
         local function getFen()
             if not activeBoard then
                 scanMidGameState()
             end
-
             if not activeBoard or not activeBoard.board or not activeBoard.pieces then
-                local placement = buildPlacementFromPieces()
-                return string.format("%s %s - - 0 1", placement, activeTurn)
+                return nil
             end
 
+            -- 1. Piece placement (rank 8 down to rank 1)
             local rows = table.create(8)
             for y = 8, 1, -1 do
                 local rowStr = ""
@@ -242,7 +226,7 @@ return {
             end
             local placement = table.concat(rows, "/")
 
-            -- Castling availability (mirrors ChessboardModule:getValidMoves including king.checked)
+            -- 2. Castling availability (mirrors ChessboardModule:getValidMoves including king.checked)
             local castling = ""
             local wKing = activeBoard.pieces[13]
             local wRookQ = activeBoard.pieces[9]
@@ -271,6 +255,7 @@ return {
                 castling = "-"
             end
 
+            -- 3. En passant target square
             local epSquare = "-"
             if activeBoard.passant and not activeBoard.passant.taken then
                 local epY = activeBoard.passant.y + (activeBoard.passant.side == "white" and -1 or 1)
@@ -280,6 +265,16 @@ return {
             end
 
             return string.format("%s %s %s %s %d %d", placement, activeTurn, castling, epSquare, halfmoveClock, fullmoveNumber)
+        end
+
+        local function notifyChange()
+            if changeCallback then
+                task.defer(function()
+                    if changeCallback then
+                        changeCallback(getFen())
+                    end
+                end)
+            end
         end
 
         local function shouldHintNow()
@@ -321,49 +316,42 @@ return {
 
         local function drawArrow(uci, color)
             clearArrows()
-
-            -- Guard against stale async engine results arriving after a move
-            if not shouldHintNow() then
-                return
-            end
             if type(uci) ~= "string" or #uci < 4 then
-                return
+                return nil
             end
 
+            local destSq = uci:sub(3, 4)
             local fromSq = getSquarePart(uci:sub(1, 2))
-            local toSq = getSquarePart(uci:sub(3, 4))
+            local toSq = getSquarePart(destSq)
             if not fromSq or not toSq then
-                return
+                return destSq
             end
 
-            local sqSize = math.min(fromSq.Size.X, fromSq.Size.Z)
-            local boardTopY = math.max(
-                fromSq.Position.Y + fromSq.Size.Y * 0.5,
-                toSq.Position.Y + toSq.Size.Y * 0.5
-            ) + 0.035
+            local sqSize = getSquareSize()
+            local boardTopY = math.max(getSquareTopY(fromSq), getSquareTopY(toSq)) + 0.04
 
             local rawStart = Vector3.new(fromSq.Position.X, boardTopY, fromSq.Position.Z)
             local rawEnd = Vector3.new(toSq.Position.X, boardTopY, toSq.Position.Z)
             local rawVec = rawEnd - rawStart
             local rawDist = rawVec.Magnitude
             if rawDist < 0.05 then
-                return
+                return destSq
             end
 
             local unit = rawVec / rawDist
-            local pStart = rawStart + unit * (sqSize * 0.12)
+            local pStart = rawStart + unit * (sqSize * 0.14)
             local pEnd = rawEnd - unit * (sqSize * 0.08)
             local dist = (pEnd - pStart).Magnitude
             if dist < 0.05 then
-                return
+                return destSq
             end
 
             local arrowColor = typeof(color) == "Color3" and color or Color3.fromRGB(0, 210, 120)
-            local transparency = 0.2
-            local thickness = 0.04
+            local transparency = 0.18
+            local thickness = math.clamp(sqSize * 0.025, 0.03, 0.08)
             local shaftWidth = sqSize * 0.18
             local headHalfWidth = sqSize * 0.24
-            local headLen = math.min(sqSize * 0.42, dist * 0.48)
+            local headLen = math.min(sqSize * 0.40, dist * 0.50)
             local shaftLen = math.max(0.01, dist - headLen)
             local shaftEnd = pStart + unit * shaftLen
 
@@ -396,6 +384,8 @@ return {
             rightWedge.Size = Vector3.new(thickness, headHalfWidth, headLen)
             rightWedge.CFrame = headBaseCF * CFrame.new(headHalfWidth * 0.5, 0, 0) * CFrame.Angles(0, 0, math.rad(-90))
             rightWedge.Parent = folder
+
+            return destSq
         end
 
         local function installHook(onChange)
@@ -430,6 +420,9 @@ return {
                 end
 
                 activeBoard = self
+                if isMyTurn and not localSide and side then
+                    localSide = side
+                end
 
                 if target == "qu" or target == "kn" then
                     awaitingPromotion = false
@@ -459,11 +452,12 @@ return {
                 return result
             end
 
-            -- Clear immediately if ClientScript destroys its turn Highlight
+            -- Clear immediately when ClientScript destroys its turn Highlight
             childRemovedConn = chessFolder.ChildRemoved:Connect(function(child)
                 if child:IsA("Highlight") then
                     isMyTurn = false
                     clearArrows()
+                    notifyChange()
                 end
             end)
 
